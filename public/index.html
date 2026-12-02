@@ -1,2 +1,29 @@
 <!DOCTYPE html>
-<html><body><h1>Chat placeholder</h1></body></html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Real-Time Chat</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <main class="chat">
+    <header class="chat-header">
+      <div>
+        <h1>Real-Time Chat</h1>
+        <p>You are <strong id="whoami">…</strong> · <span id="online">0</span> online</p>
+      </div>
+      <span id="status" class="status connecting">connecting…</span>
+    </header>
+
+    <section id="messages" class="messages" aria-live="polite"></section>
+
+    <form id="form" class="composer" autocomplete="off">
+      <input id="input" type="text" placeholder="Type a message…" maxlength="500" disabled />
+      <button type="submit" id="send" disabled>Send</button>
+    </form>
+  </main>
+
+  <script src="app.js"></script>
+</body>
+</html>
