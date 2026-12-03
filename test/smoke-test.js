@@ -2,8 +2,8 @@ const assert = require('assert');
 const { io } = require('socket.io-client');
 
 const URL = process.env.URL || 'http://localhost:3000';
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-// Resolves once connected. `inbox` records every event the server pushes.
 function connect(label, opts = {}) {
   return new Promise((resolve, reject) => {
     const socket = io(URL, { transports: ['websocket'], reconnection: false, ...opts });
@@ -29,68 +29,79 @@ function waitFor(client, predicate, timeout = 2000) {
 }
 
 const isEvent = (name, pred = () => true) => (m) => m.event === name && pred(m.data);
-const isChat = (text) => isEvent('chat', (d) => d.text === text);
+const isPrivate = (text) => isEvent('private', (d) => d.text === text);
+const privates = (client) => client.inbox.filter((m) => m.event === 'private');
 
 async function main() {
-  console.log('1) Connect two guests');
+  console.log('1) Connect three guests and receive the users list');
   const a = await connect('A');
   const b = await connect('B');
+  const c = await connect('C');
   const wA = (await waitFor(a, isEvent('welcome'))).data;
   const wB = (await waitFor(b, isEvent('welcome'))).data;
-  assert.notStrictEqual(wA.user.name, wB.user.name);
-  console.log(`   ✔ ${wA.user.name} and ${wB.user.name} connected`);
+  const wC = (await waitFor(c, isEvent('welcome'))).data;
+  assert.strictEqual(new Set([wA.user.id, wB.user.id, wC.user.id]).size, 3);
+  assert.ok(wC.users.some((u) => u.id === wA.user.id), 'C should see A in its list');
+  await waitFor(a, isEvent('users', (list) => list.length >= 3)); // A was told about B and C
+  console.log(`   ✔ ${wA.user.name}, ${wB.user.name}, ${wC.user.name} connected and see each other`);
 
-  console.log('2) A -> B delivery + ack');
-  let t = Date.now();
-  const ack = await a.socket.emitWithAck('chat', 'hello from A');
+  console.log('2) A -> B is delivered to B and echoed to A, and C receives NOTHING');
+  const t = Date.now();
+  const ack = await a.socket.emitWithAck('private', { to: wB.user.id, text: 'secret A to B' });
   assert.strictEqual(ack.ok, true);
-  const gotB = (await waitFor(b, isChat('hello from A'))).data;
-  assert.strictEqual(gotB.user.name, wA.user.name);
-  console.log(`   ✔ delivered and acknowledged in ${Date.now() - t} ms`);
+  const gotB = (await waitFor(b, isPrivate('secret A to B'))).data;
+  await waitFor(a, isPrivate('secret A to B'));
+  assert.strictEqual(gotB.from.id, wA.user.id);
+  assert.strictEqual(gotB.to.id, wB.user.id);
+  await sleep(300); // give a (buggy) broadcast time to reach C
+  assert.strictEqual(privates(c).length, 0, 'C must not receive private messages');
+  console.log(`   ✔ delivered in ${Date.now() - t} ms, C saw 0 private messages`);
 
-  console.log('3) B -> A delivery');
-  t = Date.now();
-  await b.socket.emitWithAck('chat', 'hello from B');
-  await waitFor(a, isChat('hello from B'));
-  console.log(`   ✔ delivered in ${Date.now() - t} ms`);
+  console.log('3) B -> A reply');
+  await b.socket.emitWithAck('private', { to: wA.user.id, text: 'reply B to A' });
+  await waitFor(a, isPrivate('reply B to A'));
+  assert.strictEqual(privates(c).length, 0);
+  console.log('   ✔ delivered, C still saw nothing');
 
   console.log('4) 20 rapid messages arrive in order');
-  for (let i = 1; i <= 20; i++) a.socket.emit('chat', `burst-${i}`); // no ack requested
-  await waitFor(b, isChat('burst-20'));
-  const burst = b.inbox
-    .filter((m) => m.event === 'chat' && m.data.text.startsWith('burst-'))
-    .map((m) => m.data.text);
+  for (let i = 1; i <= 20; i++) a.socket.emit('private', { to: wB.user.id, text: `burst-${i}` });
+  await waitFor(b, isPrivate('burst-20'));
+  const burst = privates(b).map((m) => m.data.text).filter((x) => x.startsWith('burst-'));
   assert.deepStrictEqual(burst, Array.from({ length: 20 }, (_, i) => `burst-${i + 1}`));
   console.log('   ✔ all 20 received in order');
 
   console.log('5) Invalid input is rejected through the ack');
-  const empty = await a.socket.emitWithAck('chat', '   ');
-  const wrong = await a.socket.emitWithAck('chat', 12345);
-  assert.deepStrictEqual(empty, { ok: false, error: 'EMPTY_MESSAGE' });
-  assert.deepStrictEqual(wrong, { ok: false, error: 'INVALID_TYPE' });
-  console.log('   ✔ EMPTY_MESSAGE and INVALID_TYPE returned');
+  const bad = (payload) => a.socket.emitWithAck('private', payload);
+  assert.deepStrictEqual(await bad({ to: wB.user.id, text: '   ' }), { ok: false, error: 'EMPTY_MESSAGE' });
+  assert.deepStrictEqual(await bad({ to: wA.user.id, text: 'me' }),  { ok: false, error: 'SELF_MESSAGE' });
+  assert.deepStrictEqual(await bad({ to: 9999, text: 'hi' }),        { ok: false, error: 'USER_OFFLINE' });
+  assert.deepStrictEqual(await bad('just a string'),                 { ok: false, error: 'INVALID_PAYLOAD' });
+  assert.deepStrictEqual(await bad({ to: 'two', text: 'hi' }),       { ok: false, error: 'INVALID_PAYLOAD' });
+  console.log('   ✔ EMPTY_MESSAGE, SELF_MESSAGE, USER_OFFLINE, INVALID_PAYLOAD returned');
 
-  console.log('6) B disconnects, A is notified');
-  const nameB = wB.user.name;
+  console.log('6) A client cannot fake the sender');
+  await a.socket.emitWithAck('private', { to: wB.user.id, text: 'spoof attempt', from: wC.user });
+  const spoof = (await waitFor(b, isPrivate('spoof attempt'))).data;
+  assert.strictEqual(spoof.from.id, wA.user.id);
+  console.log('   ✔ "from" is still A, because the server ignores client-supplied identity');
+
+  console.log('7) B disconnects: others get an updated list, sending to B fails');
+  a.inbox.length = 0; c.inbox.length = 0; // forget old events so we only see new ones
   b.socket.disconnect();
-  await waitFor(a, isEvent('system', (d) => d.text.includes(`${nameB} left`)));
-  console.log('   ✔ A saw "left" notice');
+  await waitFor(a, isEvent('users', (list) => !list.some((u) => u.id === wB.user.id)));
+  await waitFor(c, isEvent('users', (list) => !list.some((u) => u.id === wB.user.id)));
+  const toGone = await a.socket.emitWithAck('private', { to: wB.user.id, text: 'anyone there?' });
+  assert.deepStrictEqual(toGone, { ok: false, error: 'USER_OFFLINE' });
+  console.log('   ✔ A and C saw the updated list, USER_OFFLINE returned');
 
-  console.log('7) A fresh connection receives history and a new guest name');
-  const b2 = await connect('B2');
-  const wB2 = (await waitFor(b2, isEvent('welcome'))).data;
-  assert.ok(wB2.history.some((m) => m.text === 'hello from A'));
-  assert.notStrictEqual(wB2.user.name, nameB);
-  console.log(`   ✔ connected as ${wB2.user.name} with history`);
+  console.log('8) A client with reconnection ON recovers by itself');
+  const d = await connect('D', { reconnection: true, reconnectionDelay: 100 });
+  const first = (await waitFor(d, isEvent('welcome'))).data.user.name;
+  d.socket.io.engine.close(); // simulate a network drop
+  const again = await waitFor(d, isEvent('welcome', (x) => x.user.name !== first), 3000);
+  console.log(`   ✔ ${first} dropped, reconnected as ${again.data.user.name} with no manual code`);
 
-  console.log('8) A client with reconnection ON recovers by itself after a dropped connection');
-  const c = await connect('C', { reconnection: true, reconnectionDelay: 100 });
-  const first = (await waitFor(c, isEvent('welcome'))).data.user.name;
-  c.socket.io.engine.close(); // simulate a network drop
-  const again = await waitFor(c, isEvent('welcome', (d) => d.user.name !== first), 3000);
-  console.log(`   ✔ ${first} dropped, auto-reconnected as ${again.data.user.name}, no manual code`);
-
-  [a, b2, c].forEach((x) => x.socket.disconnect());
+  [a, c, d].forEach((x) => x.socket.disconnect());
   console.log('\nAll checks passed ✅');
 }
 
