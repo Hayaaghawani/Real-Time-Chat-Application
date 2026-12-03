@@ -28,26 +28,38 @@ Use `PORT=4000 npm start` for a different port.
 | `public/app.js` | Client sokcetIO logic, rendering |
 | `test/smoke-test.js` | Automated two-client test |
 
-## How Socket.IO works in this project
-1. The page loads over HTTP and includes `/socket.io/socket.io.js`.
-2. `app.js` calls `io()`. The client opens an Engine.IO connection (starting with
-   HTTP long-polling, then upgrading to a WebSocket).
-3. The server's `io.on('connection')` fires, assigns a guest identity and emits
-   `welcome` (to that client only) and `system` (to everyone).
-4. When the user submits the form, the client does
-   `socket.emit('chat', text, ackCallback)`.
-5. The server validates, stamps it with user, time and id, stores it in history,
-   runs `io.emit('chat', message)` (broadcast) and answers the sender's ack
-   with `{ok:true}` or `{ok:false, error}`.
-6. Every browser's `socket.on('chat')` renders the message. No refresh needed.
+## Features
+- Guest identity per connection (no login)
+- Live list of online users
+- Select a user and chat privately (only sender and recipient receive messages)
+- Per-conversation history and unread badges (kept in the browser tab)
+- Auto-reconnect, delivery acknowledgements and validation errors
 
-### Message protocol
-| Direction | Payload |
-|---|---|
-| client → server | `{type:"chat", text}` |
-| server → client | `{type:"welcome", user, history, onlineCount}` |
-| server → client | `{type:"chat", id, user, text, time}` |
-| server → client | `{type:"system", text, onlineCount, time}` |
+
+## How private messaging works
+1. On connect, the server creates a guest (`Guest-N`), makes the socket join the
+   room `user:N`, and sends `welcome` (identity + online users) to that socket only.
+2. The server broadcasts `users` to everyone on every join and leave.
+3. The client keeps `selectedId` (who you are chatting with). Submitting the form runs
+   `socket.emit('private', {to, text}, ack)`.
+4. The server validates the payload, finds the recipient among online users, builds
+   the message with `from` taken from the server-side `socket.data.user`, and runs
+   `io.to('user:<recipient>').to('user:<sender>').emit('private', message)`.
+5. Only those two sockets get the event. Each browser files the message under the
+   conversation with the *other* person and shows it if that conversation is open,
+   or increments the unread badge if not.
+
+
+### Event contract
+| Direction | Event | Payload |
+|---|---|---|
+| server → client | `welcome` | `{user, users}` |
+| server → all | `users` | `[{id,name}]` |
+| client → server | `private` | `{to, text}` + ack callback |
+| server → ack | | `{ok:true,id}` or `{ok:false,error}` |
+| server → sender + recipient | `private` | `{id, from, to, text, time}` |
+
+Error codes: `INVALID_PAYLOAD`, `EMPTY_MESSAGE`, `SELF_MESSAGE`, `USER_OFFLINE`.
 
 ## How to test with two browsers
 1. `npm start`
@@ -56,15 +68,6 @@ Use `PORT=4000 npm start` for a different port.
 4. Open DevTools → Network → Socket → Messages to see the raw frames.
 5. Stop and restart the server, or close and reopen a tab, to see disconnect and reconnect behaviour.
 6. Automated check (server must be running): `npm test`
-
-### Event contract
-| Direction | Event | Payload |
-|---|---|---|
-| server → client | `welcome` | `{user, history, onlineCount}` |
-| client → server | `chat` | `text` + ack callback |
-| server → ack | | `{ok:true,id}` or `{ok:false,error}` |
-| server → all | `chat` | `{id, user, text, time}` |
-| server → all | `system` | `{text, onlineCount, time}` |
 
 ## Test results
 | Scenario | Result |
