@@ -3,8 +3,9 @@
 A minimal chat app where guests chat instantly across browsers. No login, no database. Messages live in server memory.
 
 ## Tech
-- **Backend:** Node.js, Express (static files), `ws` (WebSockets)
-- **Frontend:** HTML, CSS, vanilla JavaScript (browser-native `WebSocket` API)
+- **Backend:** Node.js, Express (static files), Socket.IO
+- **Frontend:** HTML, CSS, vanilla JavaScript + the Socket.IO browser client
+  (served automatically at `/socket.io/socket.io.js`)
 
 ## Install
 ```bash
@@ -21,19 +22,24 @@ Use `PORT=4000 npm start` for a different port.
 ## Project structure
 | Path | Purpose |
 |---|---|
-| `server.js` | HTTP server + WebSocket server, guest identity, broadcast, history |
+| `server.js` | HTTP server + socketIO server, guest identity, broadcast, history |
 | `public/index.html` | Chat markup |
 | `public/style.css` | Styling |
-| `public/app.js` | Client WebSocket logic, rendering, auto-reconnect |
+| `public/app.js` | Client sokcetIO logic, rendering |
 | `test/smoke-test.js` | Automated two-client test |
 
-## How WebSockets work in this project
-1. The browser requests the page over normal HTTP.
-2. `app.js` runs `new WebSocket('ws://host')`, which sends an HTTP request with `Upgrade: websocket`.
-3. The server answers `101 Switching Protocols`. The same TCP connection stays open and becomes a **full-duplex** channel.
-4. Either side can now send frames at any time with no request/response cycle.
-5. When a user sends a message, the client sends JSON `{type:"chat", text}`. The server validates it, stamps it with the user, time and id, stores it in history, then loops over `wss.clients` and sends it to every open socket (**broadcast**).
-6. Each browser's `message` event fires and the DOM is updated, so no refresh is needed.
+## How Socket.IO works in this project
+1. The page loads over HTTP and includes `/socket.io/socket.io.js`.
+2. `app.js` calls `io()`. The client opens an Engine.IO connection (starting with
+   HTTP long-polling, then upgrading to a WebSocket).
+3. The server's `io.on('connection')` fires, assigns a guest identity and emits
+   `welcome` (to that client only) and `system` (to everyone).
+4. When the user submits the form, the client does
+   `socket.emit('chat', text, ackCallback)`.
+5. The server validates, stamps it with user, time and id, stores it in history,
+   runs `io.emit('chat', message)` (broadcast) and answers the sender's ack
+   with `{ok:true}` or `{ok:false, error}`.
+6. Every browser's `socket.on('chat')` renders the message. No refresh needed.
 
 ### Message protocol
 | Direction | Payload |
@@ -47,9 +53,18 @@ Use `PORT=4000 npm start` for a different port.
 1. `npm start`
 2. Open `http://localhost:3000` in two different browsers (or normal + incognito window). Each tab gets its own guest identity.
 3. Send messages both ways and confirm they appear instantly.
-4. Open DevTools → Network → WS → Messages to see the raw frames.
+4. Open DevTools → Network → Socket → Messages to see the raw frames.
 5. Stop and restart the server, or close and reopen a tab, to see disconnect and reconnect behaviour.
 6. Automated check (server must be running): `npm test`
+
+### Event contract
+| Direction | Event | Payload |
+|---|---|---|
+| server → client | `welcome` | `{user, history, onlineCount}` |
+| client → server | `chat` | `text` + ack callback |
+| server → ack | | `{ok:true,id}` or `{ok:false,error}` |
+| server → all | `chat` | `{id, user, text, time}` |
+| server → all | `system` | `{text, onlineCount, time}` |
 
 ## Test results
 | Scenario | Result |
@@ -62,4 +77,5 @@ Use `PORT=4000 npm start` for a different port.
 | Disconnect shows "left" notice | ✅ |
 | Reconnect gets history and a new guest name | ✅ |
 | Server restart: clients auto-reconnect, history empty | ✅ |
+
 
