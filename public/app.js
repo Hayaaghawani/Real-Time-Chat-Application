@@ -6,9 +6,10 @@ const statusEl   = document.getElementById('status');
 const whoamiEl   = document.getElementById('whoami');
 const onlineEl   = document.getElementById('online');
 
-let socket = null;
-let me = null;          // set by the server's "welcome" message
-let retryDelay = 1000;  // grows on each failed reconnect
+let me = null; // set by the server's "welcome" event
+
+// Connects to the page's own origin and reconnects automatically
+const socket = io();
 
 function setStatus(state) {
   statusEl.textContent = state;
@@ -51,57 +52,55 @@ function addSystemMessage(text) {
   scrollToBottom();
 }
 
-function connect() {
-  const protocol = location.protocol === 'https:' ? 'wss' : 'ws';
-  socket = new WebSocket(`${protocol}://${location.host}`);
-  setStatus('connecting');
+// ---- Connection lifecycle (Socket.IO handles the retrying) ----
+setStatus('connecting');
 
-  socket.addEventListener('open', () => {
-    console.log('[ws] open');
-    retryDelay = 1000; // reset backoff
-    setStatus('online');
-  });
+socket.on('connect', () => {
+  console.log('[io] connected', socket.id, 'via', socket.io.engine.transport.name);
+  socket.io.engine.once('upgrade', (t) => console.log('[io] upgraded to', t.name));
+  setStatus('online');
+});
 
-  socket.addEventListener('message', (event) => {
-    const data = JSON.parse(event.data);
+socket.on('disconnect', (reason) => {
+  console.log('[io] disconnected:', reason);
+  setStatus('offline');
+  // If the SERVER kicked us out deliberately, Socket.IO will not retry on its own
+  if (reason === 'io server disconnect') socket.connect();
+});
 
-    switch (data.type) {
-      case 'welcome':
-        me = data.user;
-        whoamiEl.textContent = me.name;
-        onlineEl.textContent = data.onlineCount;
-        messagesEl.innerHTML = '';          // clear to avoid duplicates after reconnect
-        data.history.forEach(addChatMessage);
-        break;
-      case 'chat':
-        addChatMessage(data);
-        break;
-      case 'system':
-        onlineEl.textContent = data.onlineCount;
-        addSystemMessage(data.text);
-        break;
-    }
-  });
+socket.on('connect_error', (err) => {
+  console.log('[io] connect_error:', err.message);
+  setStatus('offline');
+});
 
-  socket.addEventListener('close', () => {
-    console.log(`[ws] closed, retrying in ${retryDelay}ms`);
-    setStatus('offline');
-    setTimeout(connect, retryDelay);
-    retryDelay = Math.min(retryDelay * 2, 10000);
-  });
+socket.io.on('reconnect_attempt', (n) => console.log(`[io] reconnect attempt #${n}`));
 
-  socket.addEventListener('error', () => {
-    socket.close(); // triggers the 'close' handler → reconnect
-  });
-}
+// ---- Application events (one handler per event, no switch) ----
+socket.on('welcome', ({ user, history, onlineCount }) => {
+  me = user;
+  whoamiEl.textContent = me.name;
+  onlineEl.textContent = onlineCount;
+  messagesEl.innerHTML = ''; // clear to avoid duplicates after reconnect
+  history.forEach(addChatMessage);
+});
 
+socket.on('chat', addChatMessage);
+
+socket.on('system', ({ text, onlineCount }) => {
+  onlineEl.textContent = onlineCount;
+  addSystemMessage(text);
+});
+
+// ---- Sending ----
 form.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = input.value.trim();
-  if (!text || socket.readyState !== WebSocket.OPEN) return;
+  if (!text || !socket.connected) return;
 
-  socket.send(JSON.stringify({ type: 'chat', text }));
-  input.value = ''; // the message will appear when the server echoes it back
+  // err = server didn't acknowledge within 5 s; res = the server's ack payload
+  socket.timeout(5000).emit('chat', text, (err, res) => {
+    if (err) return addSystemMessage('Message may not have been delivered (timeout)');
+    if (!res.ok) addSystemMessage(`Message rejected: ${res.error}`);
+  });
+  input.value = ''; // the message itself appears when the server broadcasts it back
 });
-
-connect();
