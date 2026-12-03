@@ -19,6 +19,7 @@ let messageCounter = 0;
 const history = [];
 
 const onlineCount = () => io.sockets.sockets.size;
+const onlineUsers = () => [...io.sockets.sockets.values()].map((s) => s.data.user);
 
 io.on('connection', (socket) => {
   guestCounter += 1;
@@ -28,7 +29,7 @@ io.on('connection', (socket) => {
   console.log(`${user.name} connected (online: ${onlineCount()})`);
 
   // 1) Only this client: who you are + recent history
-  socket.emit('welcome', { user, history, onlineCount: onlineCount() });
+  socket.emit('welcome', { user, history, onlineCount: onlineCount(), users: onlineUsers() });
 
   // 2) Everyone (including this client): someone joined
   io.emit('system', {
@@ -36,6 +37,8 @@ io.on('connection', (socket) => {
     onlineCount: onlineCount(),
     time: Date.now(),
   });
+  io.emit('users', onlineUsers());
+
 
   // Second argument is the client's ack callback (absent if the client didn't ask for one)
   socket.on('chat', (text, ack) => {
@@ -68,6 +71,7 @@ io.on('connection', (socket) => {
       onlineCount: onlineCount(),
       time: Date.now(),
     });
+    io.emit('users', onlineUsers());
   });
 });
 
