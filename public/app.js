@@ -7,6 +7,7 @@ const whoamiEl   = document.getElementById('whoami');
 const usersEl    = document.getElementById('users');
 const noUsersEl  = document.getElementById('no-users');
 const peerNameEl = document.getElementById('peer-name');
+const typingEl   = document.getElementById('typing');
 
 const socket = io();
 
@@ -18,6 +19,10 @@ let selectedName = '';
 const conversations = new Map();    // peerId -> array of items (messages or system notes)
 const unread = new Map();           // peerId -> number
 const pendingStatuses = new Map();  // messageId -> status (if ack/status arrives before echo)
+const typingPeers = new Map();      // peerId -> peerName currently typing to us
+let typingTargetId = null;          // peerId we last emitted typing:start to
+let typingTimer = null;             // 2s inactivity timeout
+const TYPING_TIMEOUT_MS = 2000;
 const STATUS_RANK = { sent: 1, delivered: 2, seen: 3 };
 const STATUS_LABEL = { sent: '✓ Sent', delivered: '✓✓ Delivered', seen: '✓✓ Seen' };
 
@@ -115,14 +120,31 @@ function setStatus(state) {
   updateComposer();
 }
 
+function renderTyping() {
+  const name = selectedId !== null ? typingPeers.get(selectedId) : null;
+  typingEl.hidden = !name;
+  typingEl.textContent = name ? `${name} is typing...` : '';
+}
+
+function stopTyping(notify = true) {
+  clearTimeout(typingTimer);
+  typingTimer = null;
+  if (typingTargetId !== null) {
+    if (notify && socket.connected) socket.emit('typing:stop', { to: typingTargetId });
+    typingTargetId = null;
+  }
+}
+
 // ---- State changes ----
 function selectUser(u) {
+  if (selectedId !== u.id) stopTyping();
   selectedId = u.id;
   selectedName = u.name;
   unread.delete(u.id);
   peerNameEl.textContent = `Chat with ${u.name}`;
   renderUsers();
   renderConversation();
+  renderTyping();
   updateComposer();
   markConversationSeen(u.id);
   if (!input.disabled) input.focus();
@@ -201,6 +223,9 @@ socket.on('connect', () => {
 
 socket.on('disconnect', (reason) => {
   console.log('[io] disconnected:', reason);
+  stopTyping(false);
+  typingPeers.clear();
+  renderTyping();
   users = [];
   renderUsers();
   setStatus('offline');
@@ -222,12 +247,15 @@ socket.on('welcome', ({ user, users: list }) => {
   conversations.clear();
   unread.clear();
   pendingStatuses.clear();
+  stopTyping(false);
+  typingPeers.clear();
   selectedId = null;
   selectedName = '';
   whoamiEl.textContent = me.name;
   peerNameEl.textContent = 'Select a user to start chatting';
   renderUsers();
   renderConversation();
+  renderTyping();
   updateComposer();
 });
 
@@ -235,16 +263,19 @@ socket.on('users', (list) => {
   const before = users;
   users = list;
 
-  // Who disappeared? Leave a note in their conversation (if we had one)
+  // Who disappeared? Leave a note in their conversation (if we had one) and clear typing
   before
     .filter((u) => me && u.id !== me.id && !list.some((x) => x.id === u.id))
     .forEach((gone) => {
+      typingPeers.delete(gone.id);
+      if (typingTargetId === gone.id) stopTyping(false);
       if (conversations.has(gone.id)) {
         pushToConversation(gone.id, { system: true, text: `${gone.name} went offline` });
       }
     });
 
   renderUsers();
+  renderTyping();
   updateComposer();
 });
 
@@ -275,13 +306,43 @@ socket.on('message:status', ({ messageIds, status }) => {
   applyMessageStatus(messageIds, status);
 });
 
+socket.on('typing:start', ({ from }) => {
+  if (!from || (me && from.id === me.id)) return;
+  typingPeers.set(from.id, from.name);
+  renderTyping();
+});
+
+socket.on('typing:stop', ({ from }) => {
+  if (!from) return;
+  if (typingPeers.delete(from.id)) renderTyping();
+});
+
 // ---- Sending ----
+input.addEventListener('input', () => {
+  if (selectedId === null || !socket.connected) return;
+
+  if (!input.value.trim()) {
+    stopTyping();
+    return;
+  }
+
+  if (typingTargetId !== selectedId) {
+    if (typingTargetId !== null) stopTyping();
+    typingTargetId = selectedId;
+    socket.emit('typing:start', { to: selectedId });
+  }
+
+  clearTimeout(typingTimer);
+  typingTimer = setTimeout(stopTyping, TYPING_TIMEOUT_MS);
+});
+
 form.addEventListener('submit', (e) => {
   e.preventDefault();
   const text = input.value.trim();
   const to = selectedId;
   if (!text || to === null || !socket.connected) return;
 
+  stopTyping();
   socket.timeout(5000).emit('private', { to, text }, (err, res) => {
     if (err) return pushToConversation(to, { system: true, text: 'Message may not have been delivered (timeout)' });
     if (!res.ok) return pushToConversation(to, { system: true, text: `Message rejected: ${res.error}` });

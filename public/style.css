@@ -103,6 +103,14 @@ body {
   border-radius: 999px;
 }
 
+.typing {
+  padding: 4px 16px 6px;
+  font-size: 0.8rem;
+  font-style: italic;
+  color: #868e96;
+  background: #f8f9fb;
+}
+
 .composer { display: flex; gap: 8px; padding: 12px; border-top: 1px solid #e9ecef; }
 .composer input {
   flex: 1;

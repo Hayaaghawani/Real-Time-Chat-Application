@@ -49,6 +49,23 @@ io.on('connection', (socket) => {
   const user = { id: guestCounter, name: `Guest-${guestCounter}` };
   socket.data.user = user;
   socket.join(room(user.id)); // personal room: "send to user 3" = "emit to room user:3"
+  let typingTo = null;
+
+  function forwardTyping(event, payload) {
+    if (!payload || !Number.isInteger(payload.to) || payload.to === user.id) return;
+    if (!onlineUsers().some((u) => u.id === payload.to)) return;
+
+    if (event === 'typing:start') {
+      if (typingTo !== null && typingTo !== payload.to) {
+        io.to(room(typingTo)).emit('typing:stop', { from: user });
+      }
+      typingTo = payload.to;
+    } else if (typingTo === payload.to) {
+      typingTo = null;
+    }
+
+    io.to(room(payload.to)).emit(event, { from: user });
+  }
 
   console.log(`${user.name} connected (online: ${onlineUsers().length})`);
   // Only this client: who you are + who is online
@@ -102,7 +119,14 @@ io.on('connection', (socket) => {
     updateMessageStatuses(user.id, payload.messageIds, 'seen');
   });
 
+  socket.on('typing:start', (payload) => forwardTyping('typing:start', payload));
+  socket.on('typing:stop', (payload) => forwardTyping('typing:stop', payload));
+
   socket.on('disconnect', (reason) => {
+    if (typingTo !== null) {
+      io.to(room(typingTo)).emit('typing:stop', { from: user });
+      typingTo = null;
+    }
     for (const [id, record] of messageStatuses) {
       if (record.senderId === user.id || record.recipientId === user.id) {
         messageStatuses.delete(id);
