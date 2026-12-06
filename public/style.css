@@ -92,6 +92,8 @@ body {
 .msg .meta { font-size: 0.7rem; opacity: 0.7; margin-bottom: 2px; }
 .msg.mine   { align-self: flex-end;   background: #3b5bdb; color: #fff; border-bottom-right-radius: 3px; }
 .msg.theirs { align-self: flex-start; background: #e9ecef; color: #212529; border-bottom-left-radius: 3px; }
+.msg.mine .receipt { margin-left: 6px; font-weight: 600; opacity: 0.85; }
+.msg.mine .receipt.seen { color: #74ffc8; opacity: 1; }
 .system {
   align-self: center;
   font-size: 0.75rem;

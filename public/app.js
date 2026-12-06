@@ -17,6 +17,9 @@ let selectedId = null;              // who we are chatting with
 let selectedName = '';
 const conversations = new Map();    // peerId -> array of items (messages or system notes)
 const unread = new Map();           // peerId -> number
+const pendingStatuses = new Map();  // messageId -> status (if ack/status arrives before echo)
+const STATUS_RANK = { sent: 1, delivered: 2, seen: 3 };
+const STATUS_LABEL = { sent: '✓ Sent', delivered: '✓✓ Delivered', seen: '✓✓ Seen' };
 
 // ---- Rendering ----
 function formatTime(ts) {
@@ -40,6 +43,14 @@ function addItem(item) {
     const meta = document.createElement('div');
     meta.className = 'meta';
     meta.textContent = `${mine ? 'You' : item.from.name} · ${formatTime(item.time)}`;
+
+    if (mine) {
+      const statusEl = document.createElement('span');
+      statusEl.className = `receipt ${item.status || ''}`.trim();
+      statusEl.textContent = STATUS_LABEL[item.status] || '';
+      meta.appendChild(statusEl);
+      item._el = el;
+    }
 
     const body = document.createElement('div');
     body.textContent = item.text; // textContent (not innerHTML) prevents XSS
@@ -113,8 +124,65 @@ function selectUser(u) {
   renderUsers();
   renderConversation();
   updateComposer();
+  markConversationSeen(u.id);
   if (!input.disabled) input.focus();
 }
+
+function setMessageStatus(item, nextStatus) {
+  if (!STATUS_RANK[nextStatus]) return;
+  if (item.status && STATUS_RANK[nextStatus] <= STATUS_RANK[item.status]) return;
+  item.status = nextStatus;
+
+  if (item._el && item._el.isConnected) {
+    const badge = item._el.querySelector('.receipt');
+    if (badge) {
+      badge.className = `receipt ${nextStatus}`;
+      badge.textContent = STATUS_LABEL[nextStatus] || '';
+    }
+  }
+}
+
+function applyMessageStatus(messageIds, status, peerId = null) {
+  const targets = peerId !== null ? [conversations.get(peerId) || []] : conversations.values();
+  const remaining = new Set(messageIds);
+
+  for (const list of targets) {
+    for (const item of list) {
+      if (!item.system && me && item.from.id === me.id && remaining.has(item.id)) {
+        setMessageStatus(item, status);
+        remaining.delete(item.id);
+      }
+    }
+    if (remaining.size === 0) break;
+  }
+
+  for (const id of remaining) {
+    const prev = pendingStatuses.get(id);
+    if (!prev || STATUS_RANK[status] > STATUS_RANK[prev]) {
+      pendingStatuses.set(id, status);
+    }
+  }
+}
+
+function markConversationSeen(peerId) {
+  if (peerId === null || document.visibilityState !== 'visible') return;
+  const unseenIds = (conversations.get(peerId) || [])
+    .filter((item) => !item.system && item.from.id === peerId && !item._seenSent)
+    .map((item) => {
+      item._seenSent = true;
+      return item.id;
+    });
+
+  if (unseenIds.length > 0) {
+    socket.emit('message:seen', { messageIds: unseenIds });
+  }
+}
+
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && selectedId !== null) {
+    markConversationSeen(selectedId);
+  }
+});
 
 // Store an item in a conversation; draw it only if that conversation is open
 function pushToConversation(peerId, item) {
@@ -153,6 +221,7 @@ socket.on('welcome', ({ user, users: list }) => {
   // A new connection is a new identity, so conversations of the old one are gone
   conversations.clear();
   unread.clear();
+  pendingStatuses.clear();
   selectedId = null;
   selectedName = '';
   whoamiEl.textContent = me.name;
@@ -181,13 +250,29 @@ socket.on('users', (list) => {
 
 socket.on('private', (msg) => {
   const peer = msg.from.id === me.id ? msg.to : msg.from;
+
+  if (msg.from.id === me.id && pendingStatuses.has(msg.id)) {
+    msg.status = pendingStatuses.get(msg.id);
+    pendingStatuses.delete(msg.id);
+  }
+
   pushToConversation(peer.id, msg);
 
-  // Incoming message from someone we're not looking at
-  if (msg.from.id !== me.id && peer.id !== selectedId) {
-    unread.set(peer.id, (unread.get(peer.id) || 0) + 1);
-    renderUsers();
+  if (msg.from.id !== me.id) {
+    socket.emit('message:delivered', { messageId: msg.id });
+
+    if (peer.id === selectedId && document.visibilityState === 'visible') {
+      markConversationSeen(peer.id);
+    } else if (peer.id !== selectedId) {
+      unread.set(peer.id, (unread.get(peer.id) || 0) + 1);
+      renderUsers();
+    }
   }
+});
+
+socket.on('message:status', ({ messageIds, status }) => {
+  if (!Array.isArray(messageIds) || !STATUS_RANK[status]) return;
+  applyMessageStatus(messageIds, status);
 });
 
 // ---- Sending ----
@@ -199,7 +284,8 @@ form.addEventListener('submit', (e) => {
 
   socket.timeout(5000).emit('private', { to, text }, (err, res) => {
     if (err) return pushToConversation(to, { system: true, text: 'Message may not have been delivered (timeout)' });
-    if (!res.ok) pushToConversation(to, { system: true, text: `Message rejected: ${res.error}` });
+    if (!res.ok) return pushToConversation(to, { system: true, text: `Message rejected: ${res.error}` });
+    applyMessageStatus([res.id], 'sent', to);
   });
   input.value = ''; // the message appears when the server delivers it back
 });
