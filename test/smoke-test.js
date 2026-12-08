@@ -74,8 +74,9 @@ async function main() {
   const bad = (payload) => a.socket.emitWithAck('private', payload);
   assert.deepStrictEqual(await bad({ to: wB.user.id, text: '   ' }), { ok: false, error: 'EMPTY_MESSAGE' });
   assert.deepStrictEqual(await bad({ to: wA.user.id, text: 'me' }),  { ok: false, error: 'SELF_MESSAGE' });
-  assert.deepStrictEqual(await bad({ to: 9999, text: 'hi' }),        { ok: false, error: 'USER_OFFLINE' });
+  assert.deepStrictEqual(await bad({ to: '00000000-0000-4000-8000-000000000000', text: 'hi' }), { ok: false, error: 'USER_OFFLINE' });
   assert.deepStrictEqual(await bad('just a string'),                 { ok: false, error: 'INVALID_PAYLOAD' });
+  assert.deepStrictEqual(await bad({ to: 9999, text: 'hi' }),        { ok: false, error: 'INVALID_PAYLOAD' });
   assert.deepStrictEqual(await bad({ to: 'two', text: 'hi' }),       { ok: false, error: 'INVALID_PAYLOAD' });
   console.log('   ✔ EMPTY_MESSAGE, SELF_MESSAGE, USER_OFFLINE, INVALID_PAYLOAD returned');
 
@@ -94,12 +95,21 @@ async function main() {
   assert.deepStrictEqual(toGone, { ok: false, error: 'USER_OFFLINE' });
   console.log('   ✔ A and C saw the updated list, USER_OFFLINE returned');
 
-  console.log('8) A client with reconnection ON recovers by itself');
-  const d = await connect('D', { reconnection: true, reconnectionDelay: 100 });
-  const first = (await waitFor(d, isEvent('welcome'))).data.user.name;
+  console.log('8) A client with reconnection ON keeps its guest identity via auth token');
+  let storedToken = null;
+  const d = await connect('D', {
+    reconnection: true,
+    reconnectionDelay: 100,
+    auth: (cb) => cb({ token: storedToken }),
+  });
+  const firstWelcome = (await waitFor(d, isEvent('welcome'))).data;
+  storedToken = firstWelcome.token;
+  d.inbox.length = 0;
   d.socket.io.engine.close(); // simulate a network drop
-  const again = await waitFor(d, isEvent('welcome', (x) => x.user.name !== first), 3000);
-  console.log(`   ✔ ${first} dropped, reconnected as ${again.data.user.name} with no manual code`);
+  const again = await waitFor(d, isEvent('welcome'), 3000);
+  assert.strictEqual(again.data.user.id, firstWelcome.user.id);
+  assert.strictEqual(again.data.user.name, firstWelcome.user.name);
+  console.log(`   ✔ ${firstWelcome.user.name} dropped and reconnected with same identity`);
 
   [a, c, d].forEach((x) => x.socket.disconnect());
   console.log('\nAll checks passed ✅');

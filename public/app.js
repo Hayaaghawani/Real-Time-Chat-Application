@@ -9,7 +9,28 @@ const noUsersEl  = document.getElementById('no-users');
 const peerNameEl = document.getElementById('peer-name');
 const typingEl   = document.getElementById('typing');
 
-const socket = io();
+const TOKEN_KEY = 'chat_guest_token';
+
+function getStoredToken() {
+  try {
+    return localStorage.getItem(TOKEN_KEY);
+  } catch {
+    return null;
+  }
+}
+
+function setStoredToken(token) {
+  try {
+    localStorage.setItem(TOKEN_KEY, token);
+  } catch {
+    // Ignore storage quota/privacy-mode errors; identity will stay in memory for this tab
+  }
+}
+
+// Pass the stored token on every handshake, including automatic reconnects
+const socket = io({
+  auth: (cb) => cb({ token: getStoredToken() }),
+});
 
 // ---- Client-side state ----
 let me = null;                      // set by "welcome"
@@ -240,22 +261,29 @@ socket.on('connect_error', (err) => {
 socket.io.on('reconnect_attempt', (n) => console.log(`[io] reconnect attempt #${n}`));
 
 // ---- Application events ----
-socket.on('welcome', ({ user, users: list }) => {
+socket.on('welcome', ({ user, users: list, token }) => {
+  const sameIdentity = Boolean(me && me.id === user.id);
+  if (token) setStoredToken(token);
+
   me = user;
   users = list;
-  // A new connection is a new identity, so conversations of the old one are gone
-  conversations.clear();
-  unread.clear();
-  pendingStatuses.clear();
-  stopTyping(false);
-  typingPeers.clear();
-  selectedId = null;
-  selectedName = '';
   whoamiEl.textContent = me.name;
-  peerNameEl.textContent = 'Select a user to start chatting';
+
+  if (!sameIdentity) {
+    // First visit or replaced identity (invalid/expired token): reset conversation state
+    conversations.clear();
+    unread.clear();
+    pendingStatuses.clear();
+    stopTyping(false);
+    typingPeers.clear();
+    selectedId = null;
+    selectedName = '';
+    peerNameEl.textContent = 'Select a user to start chatting';
+    renderConversation();
+    renderTyping();
+  }
+
   renderUsers();
-  renderConversation();
-  renderTyping();
   updateComposer();
 });
 
