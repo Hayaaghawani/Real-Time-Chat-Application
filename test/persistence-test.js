@@ -200,10 +200,36 @@ async function runIntegrationSuite() {
     const postRestartAck = await a2.socket.emitWithAck('private', { to: userB.id, text: 'after-restart' });
     assert.strictEqual(postRestartAck.ok, true);
     assert.strictEqual(postRestartAck.id, prevMaxId + 1);
+    await waitFor(b2, 'private', (m) => m.id === postRestartAck.id);
+
+    // Offline messaging: B disconnects, A still sees B (online: false) and sends a message,
+    // then B reconnects and receives the pending message + unread count.
+    b2.socket.disconnect();
+    const listWithOfflineB = await waitFor(
+      a2,
+      'users',
+      (list) => list.some((u) => u.id === userB.id && u.online === false)
+    );
+    assert.ok(listWithOfflineB.some((u) => u.id === userB.id && u.online === false));
+
+    const offlineAck = await a2.socket.emitWithAck('private', {
+      to: userB.id,
+      text: 'sent-while-offline',
+    });
+    assert.strictEqual(offlineAck.ok, true);
+    const echoOnA = await waitFor(a2, 'private', (m) => m.id === offlineAck.id);
+    assert.strictEqual(echoOnA.status, 'sent');
+
+    const b3 = await connectClient(url, tokenB);
+    const wB3 = await waitFor(b3, 'welcome');
+    assert.strictEqual(wB3.unread[userA.id], 26); // 24 previous unread + after-restart + sent-while-offline
+    const replayed = await waitFor(b3, 'private', (m) => m.id === offlineAck.id);
+    assert.strictEqual(replayed.text, 'sent-while-offline');
+    assert.strictEqual(replayed.replay, true);
 
     a2.socket.disconnect();
-    b2.socket.disconnect();
-    console.log('   ✔ history, statuses, pagination, and ID sequence survived server restart');
+    b3.socket.disconnect();
+    console.log('   ✔ history, statuses, pagination, offline send/replay, and ID sequence survived');
   } finally {
     await stopServer(srv);
     fs.rmSync(tmpDir, { recursive: true, force: true });

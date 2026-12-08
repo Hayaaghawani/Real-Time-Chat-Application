@@ -31,6 +31,36 @@ const onlineUsers = () => {
   return [...byId.values()];
 };
 
+function buildUserListFor(userId) {
+  const byId = new Map();
+  for (const u of onlineUsers()) {
+    byId.set(u.id, { id: u.id, name: u.name, online: true });
+  }
+
+  let knownPeers = [];
+  try {
+    knownPeers = db.getKnownPeers(userId);
+  } catch (err) {
+    console.error(`Failed to load known peers for ${userId}:`, err.message);
+  }
+
+  for (const peer of knownPeers) {
+    if (!byId.has(peer.id)) {
+      byId.set(peer.id, { id: peer.id, name: peer.name, online: false });
+    }
+  }
+
+  return [...byId.values()];
+}
+
+function broadcastUserLists() {
+  for (const s of io.sockets.sockets.values()) {
+    if (s.data.user) {
+      s.emit('users', buildUserListFor(s.data.user.id));
+    }
+  }
+}
+
 function createGuestIdentity() {
   const id = crypto.randomUUID();
   return { id, name: `Guest-${id.slice(0, 4).toUpperCase()}` };
@@ -130,14 +160,14 @@ io.on('connection', (socket) => {
   }
 
   console.log(`${user.name} connected (online: ${onlineUsers().length})`);
-  // Only this client: who you are, who is online, signed token, and persisted unread counts
-  socket.emit('welcome', { user, users: onlineUsers(), token: socket.data.token, unread });
-  // Deliver any messages that were saved in 'sent' state before this socket connected
+  // Only this client: who you are, online + offline known peers, signed token, and unread counts
+  socket.emit('welcome', { user, users: buildUserListFor(user.id), token: socket.data.token, unread });
+  // Deliver any messages saved while this recipient was offline
   for (const msg of pending) {
-    socket.emit('private', msg);
+    socket.emit('private', { ...msg, replay: true });
   }
-  // Everyone (including this client): the list changed
-  io.emit('users', onlineUsers());
+  // Everyone: the list changed (tailored per user so each sees their own offline peers)
+  broadcastUserLists();
 
   socket.on('private', (payload, ack) => {
     const reply = typeof ack === 'function' ? ack : () => {};
@@ -159,8 +189,17 @@ io.on('connection', (socket) => {
     if (!text) return reply({ ok: false, error: 'EMPTY_MESSAGE' });
     if (payload.to === user.id) return reply({ ok: false, error: 'SELF_MESSAGE' });
 
-    const recipient = onlineUsers().find((u) => u.id === payload.to);
-    if (!recipient) return reply({ ok: false, error: 'USER_OFFLINE' });
+    let recipient = onlineUsers().find((u) => u.id === payload.to);
+    const wasOnline = Boolean(recipient);
+    if (!recipient) {
+      try {
+        recipient = db.getUserById(payload.to);
+      } catch (err) {
+        console.error('Failed to look up recipient:', err.message);
+        return reply({ ok: false, error: 'DB_ERROR' });
+      }
+    }
+    if (!recipient) return reply({ ok: false, error: 'USER_NOT_FOUND' });
 
     // 3) Save to SQLite BEFORE broadcasting. If DB fails, nobody sees a phantom message.
     let saved;
@@ -178,7 +217,11 @@ io.on('connection', (socket) => {
 
     // 4) Broadcast only for newly inserted messages; duplicates return existing id.
     if (saved.inserted) {
-      io.to(room(recipient.id)).to(room(user.id)).emit('private', saved.message);
+      if (wasOnline) {
+        io.to(room(recipient.id)).to(room(user.id)).emit('private', saved.message);
+      } else {
+        io.to(room(user.id)).emit('private', saved.message);
+      }
       return reply({ ok: true, id: saved.message.id });
     }
     return reply({ ok: true, id: saved.message.id, duplicate: true });
@@ -225,7 +268,7 @@ io.on('connection', (socket) => {
       typingTo = null;
     }
     console.log(`${user.name} disconnected (${reason}, online: ${onlineUsers().length})`);
-    io.emit('users', onlineUsers()); // the socket is already removed at this point
+    broadcastUserLists(); // the socket is already removed at this point
   });
 });
 

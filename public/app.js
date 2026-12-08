@@ -111,9 +111,17 @@ function renderUsers() {
     btn.type = 'button';
     btn.className = 'user' + (u.id === selectedId ? ' active' : '');
 
+    const label = document.createElement('span');
+    label.className = 'user-label';
+
+    const dot = document.createElement('span');
+    dot.className = `presence-dot ${u.online ? 'online' : 'offline'}`;
+    dot.title = u.online ? 'Online' : 'Offline';
+
     const name = document.createElement('span');
     name.textContent = u.name;
-    btn.appendChild(name);
+    label.append(dot, name);
+    btn.appendChild(label);
 
     const count = unread.get(u.id);
     if (count) {
@@ -129,16 +137,24 @@ function renderUsers() {
   });
 }
 
-// The input is usable only when connected AND the selected user is still online
+function isPeerOnline(peerId) {
+  return users.some((u) => u.id === peerId && u.online !== false);
+}
+
+// Keep input enabled for offline peers too because messages persist in SQLite
 function updateComposer() {
-  const peerOnline = users.some((u) => u.id === selectedId);
-  const enabled = socket.connected && selectedId !== null && peerOnline;
+  const peerOnline = selectedId !== null && isPeerOnline(selectedId);
+  const enabled = socket.connected && selectedId !== null;
   input.disabled = !enabled;
   sendBtn.disabled = !enabled;
 
+  if (selectedId !== null) {
+    peerNameEl.textContent = `Chat with ${selectedName} (${peerOnline ? 'online' : 'offline'})`;
+  }
+
   if (!socket.connected) input.placeholder = 'Disconnected…';
   else if (selectedId === null) input.placeholder = 'Select a user first…';
-  else if (!peerOnline) input.placeholder = `${selectedName} is offline`;
+  else if (!peerOnline) input.placeholder = `Message ${selectedName} (offline)…`;
   else input.placeholder = `Message ${selectedName}…`;
 }
 
@@ -402,14 +418,22 @@ socket.on('users', (list) => {
   const before = users;
   users = list;
 
-  // Who disappeared? Leave a note in their conversation (if we had one) and clear typing
+  // Track online -> offline and offline -> online transitions
   before
-    .filter((u) => me && u.id !== me.id && !list.some((x) => x.id === u.id))
+    .filter((u) => me && u.id !== me.id && u.online !== false && !isPeerOnline(u.id))
     .forEach((gone) => {
       typingPeers.delete(gone.id);
       if (typingTargetId === gone.id) stopTyping(false);
       if (conversations.has(gone.id)) {
         pushToConversation(gone.id, { system: true, text: `${gone.name} went offline` });
+      }
+    });
+
+  before
+    .filter((u) => me && u.id !== me.id && u.online === false && isPeerOnline(u.id))
+    .forEach((back) => {
+      if (conversations.has(back.id)) {
+        pushToConversation(back.id, { system: true, text: `${back.name} is back online` });
       }
     });
 
@@ -433,7 +457,7 @@ socket.on('private', (msg) => {
 
     if (peer.id === selectedId && document.visibilityState === 'visible') {
       markConversationSeen(peer.id);
-    } else if (peer.id !== selectedId) {
+    } else if (!msg.replay && peer.id !== selectedId) {
       unread.set(peer.id, (unread.get(peer.id) || 0) + 1);
       renderUsers();
     }
@@ -458,7 +482,7 @@ socket.on('typing:stop', ({ from }) => {
 
 // ---- Sending ----
 input.addEventListener('input', () => {
-  if (selectedId === null || !socket.connected) return;
+  if (selectedId === null || !socket.connected || !isPeerOnline(selectedId)) return;
 
   if (!input.value.trim()) {
     stopTyping();

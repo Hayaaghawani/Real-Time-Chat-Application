@@ -74,11 +74,11 @@ async function main() {
   const bad = (payload) => a.socket.emitWithAck('private', payload);
   assert.deepStrictEqual(await bad({ to: wB.user.id, text: '   ' }), { ok: false, error: 'EMPTY_MESSAGE' });
   assert.deepStrictEqual(await bad({ to: wA.user.id, text: 'me' }),  { ok: false, error: 'SELF_MESSAGE' });
-  assert.deepStrictEqual(await bad({ to: '00000000-0000-4000-8000-000000000000', text: 'hi' }), { ok: false, error: 'USER_OFFLINE' });
+  assert.deepStrictEqual(await bad({ to: '00000000-0000-4000-8000-000000000000', text: 'hi' }), { ok: false, error: 'USER_NOT_FOUND' });
   assert.deepStrictEqual(await bad('just a string'),                 { ok: false, error: 'INVALID_PAYLOAD' });
   assert.deepStrictEqual(await bad({ to: 9999, text: 'hi' }),        { ok: false, error: 'INVALID_PAYLOAD' });
   assert.deepStrictEqual(await bad({ to: 'two', text: 'hi' }),       { ok: false, error: 'INVALID_PAYLOAD' });
-  console.log('   ✔ EMPTY_MESSAGE, SELF_MESSAGE, USER_OFFLINE, INVALID_PAYLOAD returned');
+  console.log('   ✔ EMPTY_MESSAGE, SELF_MESSAGE, USER_NOT_FOUND, INVALID_PAYLOAD returned');
 
   console.log('6) A client cannot fake the sender');
   await a.socket.emitWithAck('private', { to: wB.user.id, text: 'spoof attempt', from: wC.user });
@@ -86,14 +86,14 @@ async function main() {
   assert.strictEqual(spoof.from.id, wA.user.id);
   console.log('   ✔ "from" is still A, because the server ignores client-supplied identity');
 
-  console.log('7) B disconnects: others get an updated list, sending to B fails');
+  console.log('7) B disconnects: A sees B offline (still chatable), C removes B, offline msg saves');
   a.inbox.length = 0; c.inbox.length = 0; // forget old events so we only see new ones
   b.socket.disconnect();
-  await waitFor(a, isEvent('users', (list) => !list.some((u) => u.id === wB.user.id)));
+  await waitFor(a, isEvent('users', (list) => list.some((u) => u.id === wB.user.id && u.online === false)));
   await waitFor(c, isEvent('users', (list) => !list.some((u) => u.id === wB.user.id)));
-  const toGone = await a.socket.emitWithAck('private', { to: wB.user.id, text: 'anyone there?' });
-  assert.deepStrictEqual(toGone, { ok: false, error: 'USER_OFFLINE' });
-  console.log('   ✔ A and C saw the updated list, USER_OFFLINE returned');
+  const toOffline = await a.socket.emitWithAck('private', { to: wB.user.id, text: 'anyone there?' });
+  assert.strictEqual(toOffline.ok, true);
+  console.log('   ✔ A sees B as offline, C no longer sees B, offline message persisted');
 
   console.log('8) A client with reconnection ON keeps its guest identity via auth token');
   let storedToken = null;

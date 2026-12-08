@@ -106,6 +106,25 @@ function createDatabase(dbPath = path.join(__dirname, 'chat.db')) {
     GROUP BY sender_id
   `);
 
+  const getUserByIdStmt = db.prepare(`
+    SELECT id, name
+    FROM users
+    WHERE id = ?
+  `);
+
+  const knownPeersStmt = db.prepare(`
+    SELECT u.id, u.name
+    FROM users u
+    JOIN (
+      SELECT CASE WHEN sender_id = ? THEN recipient_id ELSE sender_id END AS peer_id,
+             MAX(id) AS last_msg_id
+      FROM messages
+      WHERE sender_id = ? OR recipient_id = ?
+      GROUP BY peer_id
+    ) p ON p.peer_id = u.id
+    ORDER BY p.last_msg_id DESC
+  `);
+
   const markDeliveredStmt = db.prepare(`
     UPDATE messages
     SET status = 'delivered', delivered_at = ?
@@ -124,6 +143,14 @@ function createDatabase(dbPath = path.join(__dirname, 'chat.db')) {
 
   function upsertUser(user, now = Date.now()) {
     upsertUserStmt.run(user.id, user.name, now);
+  }
+
+  function getUserById(userId) {
+    return getUserByIdStmt.get(userId) || null;
+  }
+
+  function getKnownPeers(userId) {
+    return knownPeersStmt.all(userId, userId, userId);
   }
 
   function saveMessage({ sender, recipient, text, clientMessageId = null, now = Date.now() }) {
@@ -213,6 +240,8 @@ function createDatabase(dbPath = path.join(__dirname, 'chat.db')) {
 
   return {
     upsertUser,
+    getUserById,
+    getKnownPeers,
     saveMessage,
     getConversationHistory,
     getPendingMessagesForRecipient,
