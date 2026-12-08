@@ -6,8 +6,9 @@ const statusEl   = document.getElementById('status');
 const whoamiEl   = document.getElementById('whoami');
 const usersEl    = document.getElementById('users');
 const noUsersEl  = document.getElementById('no-users');
-const peerNameEl = document.getElementById('peer-name');
-const typingEl   = document.getElementById('typing');
+const peerNameEl   = document.getElementById('peer-name');
+const loadOlderBtn = document.getElementById('load-older');
+const typingEl     = document.getElementById('typing');
 
 const TOKEN_KEY = 'chat_guest_token';
 
@@ -37,8 +38,10 @@ let me = null;                      // set by "welcome"
 let users = [];                     // online users, pushed by the server
 let selectedId = null;              // who we are chatting with
 let selectedName = '';
-const conversations = new Map();    // peerId -> array of items (messages or system notes)
+const conversations = new Map();    // peerId -> temporary UI cache of items
+const conversationMeta = new Map(); // peerId -> { loaded, hasMore, loading }
 const unread = new Map();           // peerId -> number
+const HISTORY_PAGE_SIZE = 20;
 const pendingStatuses = new Map();  // messageId -> status (if ack/status arrives before echo)
 const typingPeers = new Map();      // peerId -> peerName currently typing to us
 let typingTargetId = null;          // peerId we last emitted typing:start to
@@ -56,35 +59,39 @@ function scrollToBottom() {
   messagesEl.scrollTop = messagesEl.scrollHeight;
 }
 
-function addItem(item) {
+function createMessageElement(item) {
   const el = document.createElement('div');
 
   if (item.system) {
     el.className = 'system';
     el.textContent = item.text;
-  } else {
-    const mine = me && item.from.id === me.id;
-    el.className = `msg ${mine ? 'mine' : 'theirs'}`;
-
-    const meta = document.createElement('div');
-    meta.className = 'meta';
-    meta.textContent = `${mine ? 'You' : item.from.name} · ${formatTime(item.time)}`;
-
-    if (mine) {
-      const statusEl = document.createElement('span');
-      statusEl.className = `receipt ${item.status || ''}`.trim();
-      statusEl.textContent = STATUS_LABEL[item.status] || '';
-      meta.appendChild(statusEl);
-      item._el = el;
-    }
-
-    const body = document.createElement('div');
-    body.textContent = item.text; // textContent (not innerHTML) prevents XSS
-
-    el.append(meta, body);
+    return el;
   }
 
-  messagesEl.appendChild(el);
+  const mine = me && item.from.id === me.id;
+  el.className = `msg ${mine ? 'mine' : 'theirs'}`;
+
+  const meta = document.createElement('div');
+  meta.className = 'meta';
+  meta.textContent = `${mine ? 'You' : item.from.name} · ${formatTime(item.time)}`;
+
+  if (mine) {
+    const statusEl = document.createElement('span');
+    statusEl.className = `receipt ${item.status || ''}`.trim();
+    statusEl.textContent = STATUS_LABEL[item.status] || '';
+    meta.appendChild(statusEl);
+    item._el = el;
+  }
+
+  const body = document.createElement('div');
+  body.textContent = item.text; // textContent (not innerHTML) prevents XSS
+
+  el.append(meta, body);
+  return el;
+}
+
+function addItem(item) {
+  messagesEl.appendChild(createMessageElement(item));
   scrollToBottom();
 }
 
@@ -157,6 +164,84 @@ function stopTyping(notify = true) {
 }
 
 // ---- State changes ----
+function updateLoadOlderButton() {
+  const meta = selectedId !== null ? conversationMeta.get(selectedId) : null;
+  loadOlderBtn.hidden = !(meta && meta.hasMore);
+  loadOlderBtn.disabled = Boolean(meta && meta.loading);
+  loadOlderBtn.textContent = meta && meta.loading ? 'Loading…' : 'Load older messages';
+}
+
+function loadConversationHistory(peerId, { beforeId = null } = {}) {
+  if (!peerId || !socket.connected) return;
+  if (!conversationMeta.has(peerId)) {
+    conversationMeta.set(peerId, { loaded: false, hasMore: false, loading: false });
+  }
+  const meta = conversationMeta.get(peerId);
+  if (meta.loading) return;
+
+  meta.loading = true;
+  if (peerId === selectedId) updateLoadOlderButton();
+
+  socket.emit('conversation:history', { peerId, beforeId, limit: HISTORY_PAGE_SIZE }, (res) => {
+    meta.loading = false;
+    if (!res || !res.ok) {
+      if (peerId === selectedId) {
+        updateLoadOlderButton();
+        pushToConversation(peerId, { system: true, text: 'Could not load message history' });
+      }
+      return;
+    }
+
+    const existing = conversations.get(peerId) || [];
+    const existingIds = new Set(existing.filter((m) => !m.system && m.id).map((m) => m.id));
+
+    if (beforeId === null) {
+      const byId = new Map(res.messages.map((m) => [m.id, m]));
+      for (const item of existing) {
+        if (!item.system && item.id && !byId.has(item.id)) byId.set(item.id, item);
+      }
+      const merged = [...byId.values()].sort((a, b) => a.id - b.id);
+      const systemNotes = existing.filter((item) => item.system);
+      conversations.set(peerId, [...merged, ...systemNotes]);
+      meta.loaded = true;
+      meta.hasMore = res.hasMore;
+
+      if (peerId === selectedId) {
+        renderConversation();
+        updateLoadOlderButton();
+        markConversationSeen(peerId);
+      }
+    } else {
+      const older = res.messages.filter((m) => !existingIds.has(m.id));
+      conversations.set(peerId, [...older, ...existing]);
+      meta.hasMore = res.hasMore;
+
+      if (peerId === selectedId) {
+        const prevHeight = messagesEl.scrollHeight;
+        const frag = document.createDocumentFragment();
+        older.forEach((item) => frag.appendChild(createMessageElement(item)));
+        messagesEl.insertBefore(frag, messagesEl.firstChild);
+        messagesEl.scrollTop += messagesEl.scrollHeight - prevHeight;
+        updateLoadOlderButton();
+      }
+    }
+
+    // Confirm delivery for any incoming 'sent' messages if tab is hidden or another peer
+    for (const msg of res.messages) {
+      if (me && msg.from.id !== me.id && msg.status === 'sent'
+          && (peerId !== selectedId || document.visibilityState !== 'visible')) {
+        socket.emit('message:delivered', { messageId: msg.id });
+      }
+    }
+  });
+}
+
+loadOlderBtn.addEventListener('click', () => {
+  if (selectedId === null) return;
+  const oldest = (conversations.get(selectedId) || []).find((m) => !m.system && m.id);
+  if (oldest) loadConversationHistory(selectedId, { beforeId: oldest.id });
+});
+
 function selectUser(u) {
   if (selectedId !== u.id) stopTyping();
   selectedId = u.id;
@@ -166,8 +251,15 @@ function selectUser(u) {
   renderUsers();
   renderConversation();
   renderTyping();
+  updateLoadOlderButton();
   updateComposer();
-  markConversationSeen(u.id);
+
+  const meta = conversationMeta.get(u.id);
+  if (!meta || !meta.loaded) {
+    loadConversationHistory(u.id);
+  } else {
+    markConversationSeen(u.id);
+  }
   if (!input.disabled) input.focus();
 }
 
@@ -210,9 +302,10 @@ function applyMessageStatus(messageIds, status, peerId = null) {
 function markConversationSeen(peerId) {
   if (peerId === null || document.visibilityState !== 'visible') return;
   const unseenIds = (conversations.get(peerId) || [])
-    .filter((item) => !item.system && item.from.id === peerId && !item._seenSent)
+    .filter((item) => !item.system && item.from.id === peerId && item.status !== 'seen' && !item._seenSent)
     .map((item) => {
       item._seenSent = true;
+      item.status = 'seen';
       return item.id;
     });
 
@@ -227,10 +320,14 @@ document.addEventListener('visibilitychange', () => {
   }
 });
 
-// Store an item in a conversation; draw it only if that conversation is open
+// Store an item in the temporary UI cache; draw it only if that conversation is open
 function pushToConversation(peerId, item) {
   if (!conversations.has(peerId)) conversations.set(peerId, []);
-  conversations.get(peerId).push(item);
+  const list = conversations.get(peerId);
+  if (!item.system && item.id && list.some((m) => !m.system && m.id === item.id)) {
+    return;
+  }
+  list.push(item);
   if (peerId === selectedId) addItem(item);
 }
 
@@ -261,7 +358,7 @@ socket.on('connect_error', (err) => {
 socket.io.on('reconnect_attempt', (n) => console.log(`[io] reconnect attempt #${n}`));
 
 // ---- Application events ----
-socket.on('welcome', ({ user, users: list, token }) => {
+socket.on('welcome', ({ user, users: list, token, unread: serverUnread }) => {
   const sameIdentity = Boolean(me && me.id === user.id);
   if (token) setStoredToken(token);
 
@@ -270,8 +367,9 @@ socket.on('welcome', ({ user, users: list, token }) => {
   whoamiEl.textContent = me.name;
 
   if (!sameIdentity) {
-    // First visit or replaced identity (invalid/expired token): reset conversation state
+    // First visit or replaced identity (invalid/expired token): reset conversation cache
     conversations.clear();
+    conversationMeta.clear();
     unread.clear();
     pendingStatuses.clear();
     stopTyping(false);
@@ -281,8 +379,21 @@ socket.on('welcome', ({ user, users: list, token }) => {
     peerNameEl.textContent = 'Select a user to start chatting';
     renderConversation();
     renderTyping();
+  } else {
+    // Reconnected as same identity: mark cached chats stale and re-sync open conversation from DB
+    for (const meta of conversationMeta.values()) {
+      meta.loaded = false;
+    }
+    if (selectedId !== null) loadConversationHistory(selectedId);
   }
 
+  if (serverUnread && typeof serverUnread === 'object') {
+    for (const [peerId, count] of Object.entries(serverUnread)) {
+      if (peerId !== selectedId && count > 0) unread.set(peerId, count);
+    }
+  }
+
+  updateLoadOlderButton();
   renderUsers();
   updateComposer();
 });
@@ -371,7 +482,11 @@ form.addEventListener('submit', (e) => {
   if (!text || to === null || !socket.connected) return;
 
   stopTyping();
-  socket.timeout(5000).emit('private', { to, text }, (err, res) => {
+  const clientMessageId = typeof crypto.randomUUID === 'function'
+    ? crypto.randomUUID()
+    : `${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+  socket.timeout(5000).emit('private', { to, text, clientMessageId }, (err, res) => {
     if (err) return pushToConversation(to, { system: true, text: 'Message may not have been delivered (timeout)' });
     if (!res.ok) return pushToConversation(to, { system: true, text: `Message rejected: ${res.error}` });
     applyMessageStatus([res.id], 'sent', to);

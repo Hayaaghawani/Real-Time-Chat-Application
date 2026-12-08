@@ -78,6 +78,19 @@ body {
 .chat { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .chat-header { padding: 14px 18px; background: #3b5bdb; color: #fff; }
 .chat-header h1 { margin: 0; font-size: 1.05rem; }
+.load-older {
+  align-self: center;
+  margin: 8px 0 0;
+  padding: 5px 12px;
+  border: 1px solid #ced4da;
+  border-radius: 999px;
+  background: #fff;
+  color: #3b5bdb;
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+.load-older:hover { background: #e7ecff; }
+.load-older:disabled { opacity: 0.6; cursor: wait; }
 
 .messages {
   flex: 1;

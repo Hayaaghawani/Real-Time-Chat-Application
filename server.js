@@ -3,11 +3,13 @@ const http = require('http');
 const crypto = require('crypto');
 const express = require('express');
 const { Server } = require('socket.io');
+const { createDatabase } = require('./db');
 
 const PORT = process.env.PORT || 3000;
+const DB_PATH = process.env.DB_PATH || path.join(__dirname, 'chat.db');
 const MAX_TEXT_LENGTH = 500;
 const TOKEN_SECRET = process.env.GUEST_SECRET || 'dev-guest-secret-change-in-production';
-const TOKEN_TTL_MS = Number(process.env.GUEST_TOKEN_TTL_MS) || 7 * 24 * 60 * 60 * 1000;
+const TOKEN_TTL_MS = Number(process.env.GUEST_TOKEN_TTL_MS) || 7 * 24 * 60 * 60 * 1000; //this means 7 days
 const UUID_V4_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 const app = express();
@@ -15,11 +17,7 @@ app.use(express.static(path.join(__dirname, 'public')));
 
 const server = http.createServer(app);
 const io = new Server(server);
-
-// ---- In-memory state (the server stores message statuses only, not message text) ----
-let messageCounter = 0;
-const messageStatuses = new Map(); // messageId -> { senderId, recipientId, status }
-const STATUS_ORDER = { sent: 1, delivered: 2, seen: 3 };
+const db = createDatabase(DB_PATH);
 
 // ---- Helpers ----
 const room = (userId) => `user:${userId}`;
@@ -71,20 +69,12 @@ function verifyGuestToken(token) {
 }
 
 function updateMessageStatuses(actorId, messageIds, nextStatus) {
-  const bySender = new Map();
-
-  for (const id of messageIds) {
-    if (!Number.isInteger(id)) continue;
-    const record = messageStatuses.get(id);
-    if (!record || record.recipientId !== actorId) continue;
-    if (STATUS_ORDER[nextStatus] <= STATUS_ORDER[record.status]) continue;
-
-    record.status = nextStatus;
-    if (!bySender.has(record.senderId)) bySender.set(record.senderId, []);
-    bySender.get(record.senderId).push(id);
-
-    // Terminal state: remove so the Map cannot grow unboundedly or repeat 'seen'
-    if (nextStatus === 'seen') messageStatuses.delete(id);
+  let bySender;
+  try {
+    bySender = db.advanceMessageStatuses(actorId, messageIds, nextStatus);
+  } catch (err) {
+    console.error(`Failed to update message status (${nextStatus}):`, err.message);
+    return;
   }
 
   for (const [senderId, ids] of bySender) {
@@ -129,9 +119,23 @@ io.on('connection', (socket) => {
     io.to(room(payload.to)).emit(event, { from: user });
   }
 
+  let unread = {};
+  let pending = [];
+  try {
+    db.upsertUser(user);
+    unread = db.getUnreadCountsForRecipient(user.id);
+    pending = db.getPendingMessagesForRecipient(user.id);
+  } catch (err) {
+    console.error(`DB initialization failed for ${user.name}:`, err.message);
+  }
+
   console.log(`${user.name} connected (online: ${onlineUsers().length})`);
-  // Only this client: who you are, who is online, and the signed guest token
-  socket.emit('welcome', { user, users: onlineUsers(), token: socket.data.token });
+  // Only this client: who you are, who is online, signed token, and persisted unread counts
+  socket.emit('welcome', { user, users: onlineUsers(), token: socket.data.token, unread });
+  // Deliver any messages that were saved in 'sent' state before this socket connected
+  for (const msg of pending) {
+    socket.emit('private', msg);
+  }
   // Everyone (including this client): the list changed
   io.emit('users', onlineUsers());
 
@@ -142,6 +146,13 @@ io.on('connection', (socket) => {
     if (!payload || typeof payload.text !== 'string' || !isValidUserId(payload.to)) {
       return reply({ ok: false, error: 'INVALID_PAYLOAD' });
     }
+    let clientMessageId = null;
+    if (payload.clientMessageId !== undefined && payload.clientMessageId !== null) {
+      if (typeof payload.clientMessageId !== 'string' || !payload.clientMessageId || payload.clientMessageId.length > 100) {
+        return reply({ ok: false, error: 'INVALID_PAYLOAD' });
+      }
+      clientMessageId = payload.clientMessageId;
+    }
 
     // 2) Content and recipient checks
     const text = payload.text.trim().slice(0, MAX_TEXT_LENGTH);
@@ -151,24 +162,48 @@ io.on('connection', (socket) => {
     const recipient = onlineUsers().find((u) => u.id === payload.to);
     if (!recipient) return reply({ ok: false, error: 'USER_OFFLINE' });
 
-    // 3) Build the official message. "from" comes from the server, never the client.
-    messageCounter += 1;
-    const message = {
-      id: messageCounter,
-      from: socket.data.user,
-      to: recipient,
-      text,
-      time: Date.now(),
-    };
+    // 3) Save to SQLite BEFORE broadcasting. If DB fails, nobody sees a phantom message.
+    let saved;
+    try {
+      saved = db.saveMessage({
+        sender: socket.data.user,
+        recipient,
+        text,
+        clientMessageId,
+      });
+    } catch (err) {
+      console.error('Failed to save private message:', err.message);
+      return reply({ ok: false, error: 'DB_ERROR' });
+    }
 
-    // 4) Track initial status and deliver to both rooms.
-    messageStatuses.set(message.id, {
-      senderId: user.id,
-      recipientId: recipient.id,
-      status: 'sent',
-    });
-    io.to(room(recipient.id)).to(room(user.id)).emit('private', message);
-    reply({ ok: true, id: message.id });
+    // 4) Broadcast only for newly inserted messages; duplicates return existing id.
+    if (saved.inserted) {
+      io.to(room(recipient.id)).to(room(user.id)).emit('private', saved.message);
+      return reply({ ok: true, id: saved.message.id });
+    }
+    return reply({ ok: true, id: saved.message.id, duplicate: true });
+  });
+
+  socket.on('conversation:history', (payload, ack) => {
+    const reply = typeof ack === 'function' ? ack : () => {};
+    if (!payload || !isValidUserId(payload.peerId) || payload.peerId === user.id) {
+      return reply({ ok: false, error: 'INVALID_PAYLOAD' });
+    }
+    if (payload.beforeId !== undefined && payload.beforeId !== null
+        && (!Number.isInteger(payload.beforeId) || payload.beforeId <= 0)) {
+      return reply({ ok: false, error: 'INVALID_PAYLOAD' });
+    }
+
+    try {
+      const result = db.getConversationHistory(user.id, payload.peerId, {
+        beforeId: payload.beforeId ?? null,
+        limit: payload.limit,
+      });
+      return reply({ ok: true, ...result });
+    } catch (err) {
+      console.error('Failed to load conversation history:', err.message);
+      return reply({ ok: false, error: 'DB_ERROR' });
+    }
   });
 
   socket.on('message:delivered', (payload) => {
@@ -189,17 +224,13 @@ io.on('connection', (socket) => {
       io.to(room(typingTo)).emit('typing:stop', { from: user });
       typingTo = null;
     }
-    const stillOnline = onlineUsers().some((u) => u.id === user.id);
-    if (!stillOnline) {
-      for (const [id, record] of messageStatuses) {
-        if (record.senderId === user.id || record.recipientId === user.id) {
-          messageStatuses.delete(id);
-        }
-      }
-    }
     console.log(`${user.name} disconnected (${reason}, online: ${onlineUsers().length})`);
     io.emit('users', onlineUsers()); // the socket is already removed at this point
   });
 });
 
-server.listen(PORT, () => console.log(`Chat server running at http://localhost:${PORT}`));
+if (require.main === module) {
+  server.listen(PORT, () => console.log(`Chat server running at http://localhost:${PORT}`));
+}
+
+module.exports = { app, server, io, db };
